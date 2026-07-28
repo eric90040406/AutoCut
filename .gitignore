@@ -1,0 +1,25 @@
+# Node / Electron
+app/node_modules/
+app/dist/
+app/release/
+
+# Python
+backend/.venv/
+backend/build/
+backend/dist/
+__pycache__/
+*.pyc
+
+# Bundled third-party binaries (too large for git; see README for how to
+# obtain and place them)
+app/resources/ffmpeg/*.exe
+
+# Scratch/output from running the pipeline
+backend/tests/_work*/
+backend/tests/output*.mp4
+backend/tests/*.png
+backend/tests/*.jpg
+backend/tests/*.cube
+
+# Local tool config
+.claude/

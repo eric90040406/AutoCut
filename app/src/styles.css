@@ -1,0 +1,294 @@
+* {
+  box-sizing: border-box;
+}
+
+body {
+  margin: 0;
+  font-family: -apple-system, "Segoe UI", "Microsoft JhengHei", sans-serif;
+  background: #1a1712;
+  color: #f0ece4;
+}
+
+.app {
+  min-height: 100vh;
+  display: flex;
+  flex-direction: column;
+}
+
+.app-header {
+  padding: 16px 24px;
+  border-bottom: 1px solid #3a332a;
+}
+
+.app-header h1 {
+  margin: 0;
+  font-size: 18px;
+  letter-spacing: 0.02em;
+  color: #e8a15c;
+}
+
+.screen {
+  flex: 1;
+  padding: 24px;
+  display: flex;
+  flex-direction: column;
+  gap: 20px;
+  overflow-y: auto;
+}
+
+h2 {
+  margin: 0;
+  font-size: 16px;
+  font-weight: 600;
+}
+
+button {
+  background: #3a332a;
+  color: #f0ece4;
+  border: 1px solid #52493c;
+  border-radius: 6px;
+  padding: 8px 16px;
+  font-size: 14px;
+  cursor: pointer;
+}
+
+button:hover:not(:disabled) {
+  background: #4a4136;
+}
+
+button:disabled {
+  opacity: 0.4;
+  cursor: default;
+}
+
+button.primary {
+  background: #c97a2b;
+  border-color: #c97a2b;
+  color: #1a1712;
+  font-weight: 600;
+}
+
+button.primary:hover {
+  background: #e08b34;
+}
+
+.file-list {
+  list-style: none;
+  margin: 8px 0 0;
+  padding: 0;
+  font-size: 13px;
+  color: #b8b0a2;
+}
+
+.file-single {
+  font-size: 13px;
+  color: #b8b0a2;
+  word-break: break-all;
+}
+
+.error-banner {
+  background: #4a2020;
+  border-bottom: 1px solid #6a2c2c;
+  padding: 10px 24px;
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+}
+
+.warning-banner {
+  background: #4a3a1a;
+  border: 1px solid #6a5426;
+  border-radius: 6px;
+  padding: 10px 16px;
+  font-size: 13px;
+}
+
+.spinner {
+  width: 24px;
+  height: 24px;
+  border: 3px solid #52493c;
+  border-top-color: #e8a15c;
+  border-radius: 50%;
+  animation: spin 0.8s linear infinite;
+}
+
+@keyframes spin {
+  to {
+    transform: rotate(360deg);
+  }
+}
+
+.log-list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  font-size: 13px;
+  color: #b8b0a2;
+  max-height: 400px;
+  overflow-y: auto;
+}
+
+.review-summary {
+  font-size: 13px;
+  color: #b8b0a2;
+  margin: 0;
+}
+
+.slot-list {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  overflow-y: auto;
+  flex: 1;
+}
+
+.slot-row {
+  display: flex;
+  align-items: center;
+  gap: 14px;
+  padding: 8px 12px;
+  background: #241f18;
+  border: 1px solid #3a332a;
+  border-radius: 8px;
+}
+
+.slot-empty {
+  opacity: 0.6;
+  font-size: 13px;
+}
+
+.slot-index {
+  width: 36px;
+  font-size: 12px;
+  color: #8a8274;
+  flex-shrink: 0;
+}
+
+.thumb {
+  width: 96px;
+  height: 54px;
+  object-fit: cover;
+  border-radius: 4px;
+  background: #000;
+  flex-shrink: 0;
+}
+
+.thumb-loading {
+  background: #3a332a;
+}
+
+.slot-meta {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  flex: 1;
+  min-width: 0;
+  font-size: 12px;
+  color: #b8b0a2;
+}
+
+.slot-clip {
+  color: #f0ece4;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.slot-controls {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-shrink: 0;
+}
+
+.slot-controls button {
+  padding: 4px 10px;
+  font-size: 12px;
+}
+
+.slot-cand-index {
+  font-size: 12px;
+  color: #8a8274;
+  min-width: 32px;
+  text-align: center;
+}
+
+.review-actions {
+  display: flex;
+  gap: 12px;
+  padding-top: 8px;
+  border-top: 1px solid #3a332a;
+}
+
+.grading-panel {
+  display: flex;
+  gap: 24px;
+  flex-wrap: wrap;
+  padding: 12px 16px;
+  background: #241f18;
+  border: 1px solid #3a332a;
+  border-radius: 8px;
+}
+
+.grading-slider {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 13px;
+  color: #b8b0a2;
+}
+
+.grading-slider input[type="range"] {
+  width: 140px;
+}
+
+.grading-value {
+  min-width: 36px;
+  color: #f0ece4;
+}
+
+.subtitle-editor {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 12px 16px;
+  background: #241f18;
+  border: 1px solid #3a332a;
+  border-radius: 8px;
+}
+
+.subtitle-editor h3 {
+  margin: 0;
+  font-size: 14px;
+}
+
+.subtitle-cue {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.subtitle-cue input[type="number"] {
+  width: 64px;
+  background: #1a1712;
+  border: 1px solid #52493c;
+  border-radius: 4px;
+  color: #f0ece4;
+  padding: 4px 6px;
+}
+
+.subtitle-text {
+  flex: 1;
+  background: #1a1712;
+  border: 1px solid #52493c;
+  border-radius: 4px;
+  color: #f0ece4;
+  padding: 4px 8px;
+}
+
+.output-player {
+  width: 100%;
+  max-width: 720px;
+  border-radius: 8px;
+  background: #000;
+}

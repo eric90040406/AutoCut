@@ -94,6 +94,92 @@ def _concat(segment_paths: list[str], dest: str, ffmpeg_bin: str) -> None:
         os.unlink(list_path)
 
 
+def _ffprobe_duration(path: str, ffmpeg_bin: str) -> float:
+    cmd = [_ffprobe_bin(ffmpeg_bin), "-v", "error", "-show_entries", "format=duration", "-of", "csv=p=0", path]
+    result = subprocess.run(cmd, capture_output=True, text=True)
+    return float(result.stdout.strip())
+
+
+# Below this, a transition isn't perceptible anyway (falls back to a hard
+# cut); above this, cap the overlap so it can't eat a big chunk of either
+# adjacent segment's visible content.
+MIN_TRANSITION_DURATION = 0.12
+MAX_TRANSITION_DURATION = 0.25
+
+
+def _concat_with_transitions(
+    segment_paths: list[str],
+    transitions: list[str | None],
+    dest: str,
+    ffmpeg_bin: str,
+) -> None:
+    """Join segments with a mix of hard cuts and xfade transitions (PRD
+    4.7: strong beats get a flash/zoom impact, everything else a hard
+    cut). `transitions[i]` is the join between segment_paths[i] and
+    segment_paths[i+1] -- None for a hard cut, else an xfade transition
+    name. Falls back to the cheap stream-copy concat demuxer when no
+    transitions are needed at all, since re-encoding through a filter
+    graph is only necessary once xfade is involved."""
+    if not any(transitions):
+        _concat(segment_paths, dest, ffmpeg_bin)
+        return
+
+    durations = [_ffprobe_duration(p, ffmpeg_bin) for p in segment_paths]
+
+    inputs: list[str] = []
+    for p in segment_paths:
+        inputs += ["-i", p]
+
+    filter_parts = []
+    # xfade refuses to combine two inputs whose filtergraph timebases
+    # differ, which a raw decoded stream (tbn from the source) and a
+    # concat/xfade filter output (an internal microsecond timebase)
+    # always do. Pin every video label -- inputs and every intermediate
+    # output -- to the same explicit timebase so any node can feed any
+    # other node later in the chain.
+    for i in range(len(segment_paths)):
+        filter_parts.append(f"[{i}:v]settb=1/{OUTPUT_FPS},fps={OUTPUT_FPS}[vn{i}]")
+
+    prev_v, prev_a = "vn0", "0:a"
+    cursor = durations[0]  # cumulative duration of prev_v/prev_a's timeline so far
+
+    for i in range(1, len(segment_paths)):
+        trans = transitions[i - 1]
+        cur_v, cur_a = f"vn{i}", f"{i}:a"
+        out_v, out_a = f"v{i}", f"a{i}"
+
+        # Audio always hard-joins regardless of the video transition --
+        # PRD only asks for a visual flash/zoom, not an audio crossfade.
+        filter_parts.append(f"[{prev_a}][{cur_a}]concat=n=2:v=0:a=1[{out_a}]")
+
+        dur = min(MAX_TRANSITION_DURATION, cursor * 0.4, durations[i] * 0.4) if trans else 0.0
+        if trans and dur >= MIN_TRANSITION_DURATION:
+            offset = cursor - dur
+            filter_parts.append(
+                f"[{prev_v}][{cur_v}]xfade=transition={trans}:duration={dur:.3f}:offset={offset:.3f},"
+                f"settb=1/{OUTPUT_FPS}[{out_v}]"
+            )
+            cursor = cursor + durations[i] - dur
+        else:
+            # No transition requested, or the adjacent segments are too
+            # short for one to fit safely -- hard cut instead.
+            filter_parts.append(f"[{prev_v}][{cur_v}]concat=n=2:v=1:a=0,settb=1/{OUTPUT_FPS}[{out_v}]")
+            cursor = cursor + durations[i]
+
+        prev_v, prev_a = out_v, out_a
+
+    filter_complex = ";".join(filter_parts)
+    cmd = [
+        ffmpeg_bin, "-y", *inputs,
+        "-filter_complex", filter_complex,
+        "-map", f"[{prev_v}]", "-map", f"[{prev_a}]",
+        "-c:v", "libx264", "-preset", "fast", "-crf", "18",
+        "-c:a", "aac", "-b:a", "192k",
+        dest,
+    ]
+    _run(cmd)
+
+
 def _escape_filter_path(path: str) -> str:
     """FFmpeg's filtergraph parser treats ':' and '\\' specially, so a
     Windows path (drive-letter colon, backslash separators) breaks a
@@ -161,20 +247,23 @@ def assemble(
     srt_path: str | None = None,
 ) -> None:
     os.makedirs(work_dir, exist_ok=True)
-    segment_paths = []
+    segment_paths: list[str] = []
+    transitions: list[str | None] = []
     for i, slot in enumerate(slots):
         if not slot.candidates:
             continue  # nothing fit this slot; leave a gap rather than crash (V1 accepts this)
         cand = slot.candidates[slot.chosen]
         seg_path = os.path.join(work_dir, f"seg_{i:04d}.mp4")
         _conform_segment(cand.clip_path, cand.in_time, cand.out_time, seg_path, ffmpeg_bin)
+        if segment_paths:
+            transitions.append(slot.transition_in)
         segment_paths.append(seg_path)
 
     if not segment_paths:
         raise RuntimeError("no slots produced a usable segment")
 
     concat_path = os.path.join(work_dir, "concat.mp4")
-    _concat(segment_paths, concat_path, ffmpeg_bin)
+    _concat_with_transitions(segment_paths, transitions, concat_path, ffmpeg_bin)
     _grade_and_mix(
         concat_path, music_path, lut_path, output_path, ffmpeg_bin,
         grain_strength=grain_strength, vignette_strength=vignette_strength, srt_path=srt_path,

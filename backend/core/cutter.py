@@ -48,12 +48,17 @@ class Slot:
     slot_end: float
     candidates: list[Candidate]  # sorted best-first; [] if nothing fit
     chosen: int = 0
+    # Transition used when cutting INTO this slot from the previous one
+    # (PRD 4.7): None = hard cut, else an FFmpeg xfade transition name.
+    # Slot 0 is always None -- there's no previous slot to transition from.
+    transition_in: str | None = None
 
     def to_dict(self) -> dict:
         return {
             "slot_start": self.slot_start,
             "slot_end": self.slot_end,
             "chosen": self.chosen,
+            "transition_in": self.transition_in,
             "candidates": [
                 {"clip_path": c.clip_path, "in_time": c.in_time, "out_time": c.out_time, "score": c.score}
                 for c in self.candidates
@@ -66,6 +71,7 @@ class Slot:
             slot_start=d["slot_start"],
             slot_end=d["slot_end"],
             chosen=d.get("chosen", 0),
+            transition_in=d.get("transition_in"),
             candidates=[Candidate(**c) for c in d["candidates"]],
         )
 
@@ -109,12 +115,21 @@ def _refine_boundary(sharpness: np.ndarray, frame: int) -> int:
     return lo + int(np.argmax(window))
 
 
+STRONG_BEAT_TRANSITIONS = ["fadewhite", "zoomin"]  # PRD 4.7: flash / zoom impact
+
+
 def build_slots(beats: BeatResult, clips: list[ScoredClip]) -> list[Slot]:
     used_ranges: dict[str, list[tuple[int, int]]] = {c.path: [] for c in clips}
     slots: list[Slot] = []
+    strong_count = 0
 
-    for slot_start, slot_end in zip(beats.beat_times[:-1], beats.beat_times[1:]):
+    for i, (slot_start, slot_end) in enumerate(zip(beats.beat_times[:-1], beats.beat_times[1:])):
         slot_duration = float(slot_end - slot_start)
+
+        transition_in = None
+        if i > 0 and bool(beats.is_strong[i]):
+            transition_in = STRONG_BEAT_TRANSITIONS[strong_count % len(STRONG_BEAT_TRANSITIONS)]
+            strong_count += 1
         candidates: list[tuple[float, ScoredClip, int, int]] = []  # score, clip, start, end
 
         for clip in clips:
@@ -141,7 +156,10 @@ def build_slots(beats: BeatResult, clips: list[ScoredClip]) -> list[Slot]:
                 score=float(score),
             ))
 
-        slots.append(Slot(slot_start=float(slot_start), slot_end=float(slot_end), candidates=cand_objs))
+        slots.append(Slot(
+            slot_start=float(slot_start), slot_end=float(slot_end),
+            candidates=cand_objs, transition_in=transition_in,
+        ))
 
         if cand_objs:
             top = candidates[0]

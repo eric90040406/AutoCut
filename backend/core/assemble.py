@@ -198,6 +198,14 @@ def _escape_filter_path(path: str) -> str:
     return posix.replace(":", r"\:")
 
 
+def letterbox_filter(width: int, height: int) -> str:
+    """Cinematic bars: crop to ~2.39:1 picture, pad back to full frame.
+    Output dimensions never change; bars are pure black."""
+    pic_h = int(height * 0.76) // 2 * 2
+    bar = (height - pic_h) // 2
+    return f"crop={width}:{pic_h}:0:{bar},pad={width}:{height}:0:{bar}:black"
+
+
 def _grade_and_mix(
     concat_path: str,
     music_path: str,
@@ -209,6 +217,11 @@ def _grade_and_mix(
     srt_path: str | None = None,
     preset: str = "medium",
     crf: str = "18",
+    natural_db: float = 0.0,
+    music_db: float = MUSIC_VOLUME_DB,
+    letterbox: bool = False,
+    width: int = OUTPUT_WIDTH,
+    height: int = OUTPUT_HEIGHT,
 ) -> None:
     """Apply LUT + grain/vignette (Q10, adjustable via sliders in the
     review screen) and mix the kept original audio with the background
@@ -218,7 +231,10 @@ def _grade_and_mix(
     # vignette's `angle` param is inverted: PI/2 = no vignette, smaller = stronger.
     vignette_angle = (3.14159265 / 2) - max(0.0, min(1.0, vignette_strength)) * (3.14159265 / 4)
 
-    filters = [f"lut3d=file='{_escape_filter_path(lut_path)}'"]
+    filters = []
+    if letterbox:
+        filters.append(letterbox_filter(width, height))
+    filters.append(f"lut3d=file='{_escape_filter_path(lut_path)}'")
     if grain_alls > 0:
         filters.append(f"noise=alls={grain_alls:.2f}:allf=t+u")
     if vignette_strength > 0:
@@ -227,10 +243,13 @@ def _grade_and_mix(
         filters.append(f"subtitles='{_escape_filter_path(srt_path)}'")
     vf = ",".join(filters)
 
+    # Natural sound (waves/wind from the clips) under the music: mainstone
+    # mode defaults natural -18dB relative to music; montage keeps legacy
+    # original-full + music -15dB. normalize=0 keeps levels as set.
     filter_complex = (
-        "[0:a]anull[orig];"
-        f"[1:a]volume={MUSIC_VOLUME_DB}dB[music];"
-        "[orig][music]amix=inputs=2:duration=first:dropout_transition=0[aout]"
+        f"[0:a]volume={natural_db:.1f}dB[orig];"
+        f"[1:a]volume={music_db:.1f}dB[music];"
+        "[orig][music]amix=inputs=2:duration=first:dropout_transition=0:normalize=0[aout]"
     )
     cmd = [
         ffmpeg_bin, "-y",
@@ -259,6 +278,10 @@ def assemble(
     srt_path: str | None = None,
     aspect: str = "16:9",
     preview: bool = False,
+    natural_db: float = 0.0,
+    music_db: float = MUSIC_VOLUME_DB,
+    letterbox: bool = False,
+    hard_cuts_only: bool = False,
 ) -> None:
     width, height = ASPECTS.get(aspect, ASPECTS["16:9"])
     fps, preset, crf = OUTPUT_FPS, "fast", "18"
@@ -278,7 +301,7 @@ def assemble(
         _conform_segment(cand.clip_path, cand.in_time, cand.out_time, seg_path, ffmpeg_bin,
                          width=width, height=height, fps=fps, preset=preset, crf=crf)
         if segment_paths:
-            transitions.append(slot.transition_in)
+            transitions.append(None if hard_cuts_only else slot.transition_in)
         segment_paths.append(seg_path)
 
     if not segment_paths:
@@ -291,4 +314,6 @@ def assemble(
         concat_path, music_path, lut_path, output_path, ffmpeg_bin,
         grain_strength=grain_strength, vignette_strength=vignette_strength, srt_path=srt_path,
         preset="ultrafast" if preview else "medium", crf=crf,
+        natural_db=natural_db, music_db=music_db,
+        letterbox=letterbox, width=width, height=height,
     )

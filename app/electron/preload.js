@@ -3,7 +3,7 @@ const { contextBridge, ipcRenderer, webUtils } = require("electron");
 contextBridge.exposeInMainWorld("api", {
   selectClips: () => ipcRenderer.invoke("dialog:selectClips"),
   selectMusic: () => ipcRenderer.invoke("dialog:selectMusic"),
-  analyze: (clips, music) => ipcRenderer.invoke("pipeline:analyze", { clips, music }),
+  analyze: (clips, music, mode, shotSeconds) => ipcRenderer.invoke("pipeline:analyze", { clips, music, mode, shotSeconds }),
   render: (project) => ipcRenderer.invoke("pipeline:render", { project }),
   preview: (project) => ipcRenderer.invoke("pipeline:preview", { project }),
   getThumbnail: (clipPath, time) => ipcRenderer.invoke("thumbnail:get", { clipPath, time }),

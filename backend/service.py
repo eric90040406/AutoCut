@@ -58,7 +58,7 @@ def cmd_analyze(args: argparse.Namespace) -> None:
     scored = combine_scores(analyses)
 
     emit("progress", stage="cutter", message="building edit decision list")
-    slots = build_slots(beats, scored)
+    slots = build_slots(beats, scored, mode=args.mode, shot_seconds=args.shot_seconds)
     filled = sum(1 for s in slots if s.candidates)
 
     project = {
@@ -75,7 +75,20 @@ def cmd_analyze(args: argparse.Namespace) -> None:
         "waveform": [round(float(x), 3) for x in (beats.waveform if beats.waveform is not None else [])],
         "slots": [s.to_dict() for s in slots],
         # UI-owned state, persisted in the same JSON so autosave = one file.
-        "settings": {"aspect": "16:9", "style": "cinema", "style_intensity": 1.0},
+        # Mainstone natural mode is the default: hard cuts, natural grade,
+        # no grain/vignette, letterbox, natural sound -18dB under music,
+        # subtitles off. Montage keeps the beat-cut defaults.
+        "settings": (
+            {"mode": "mainstone", "analyzed_mode": "mainstone", "aspect": "16:9", "style": "natural",
+             "style_intensity": 1.0, "shot_seconds": args.shot_seconds,
+             "natural_db": -18.0, "music_db": 0.0, "letterbox": True,
+             "subtitles_enabled": False}
+            if args.mode == "mainstone" else
+            {"mode": "montage", "analyzed_mode": "montage", "aspect": "16:9", "style": "cinema",
+             "style_intensity": 1.0, "shot_seconds": args.shot_seconds,
+             "natural_db": 0.0, "music_db": -15.0, "letterbox": False,
+             "subtitles_enabled": True}
+        ),
         "subtitles": [],
     }
     os.makedirs(os.path.dirname(args.project) or ".", exist_ok=True)
@@ -100,6 +113,7 @@ def cmd_make_lut(args: argparse.Namespace) -> None:
 # Style preset -> (lut_intensity, grain, vignette) at intensity 1.0.
 # The UI previews these with CSS filters; render applies the real thing.
 STYLE_PRESETS = {
+    "natural": (0.15, 0.0, 0.0),  # mainstone: barely-there grade, no effects
     "original": (0.0, 0.0, 0.0),
     "cinema": (1.0, 1.0, 1.0),
     "clean": (0.35, 0.0, 0.25),
@@ -122,7 +136,8 @@ def cmd_render(args: argparse.Namespace) -> None:
     if args.subtitles:
         with open(args.subtitles, "r", encoding="utf-8") as f:
             cues = json.load(f)
-    if cues:
+    settings0 = project.get("settings", {})
+    if cues and settings0.get("subtitles_enabled", True):
         srt_path = os.path.join(args.work_dir, "subtitles.srt")
         write_srt(cues, srt_path)
 
@@ -144,6 +159,7 @@ def cmd_render(args: argparse.Namespace) -> None:
         write_cube(lut_path, intensity=lut_i * intensity)
 
     emit("progress", stage="render", message="assembling output", current=0, total=len(slots))
+    mode = settings.get("mode", "montage")
     assemble(
         slots, project["music_path"], lut_path, args.out, args.work_dir,
         ffmpeg_bin=args.ffmpeg,
@@ -152,6 +168,10 @@ def cmd_render(args: argparse.Namespace) -> None:
         srt_path=srt_path,
         aspect=aspect,
         preview=args.preview,
+        natural_db=float(settings.get("natural_db", 0.0)),
+        music_db=float(settings.get("music_db", -15.0)),
+        letterbox=bool(settings.get("letterbox", False)),
+        hard_cuts_only=(mode == "mainstone"),
     )
     emit("preview_done" if args.preview else "render_done",
          output_path=args.out, aspect=aspect, preview=args.preview)
@@ -165,6 +185,9 @@ def main() -> None:
     p_analyze.add_argument("--clips", nargs="+", required=True)
     p_analyze.add_argument("--music", required=True)
     p_analyze.add_argument("--project", required=True, help="output path for the project JSON")
+    p_analyze.add_argument("--mode", choices=["mainstone", "montage"], default="mainstone")
+    p_analyze.add_argument("--shot-seconds", type=float, default=4.5,
+                           help="mainstone long-shot length target (3-6s)")
     p_analyze.set_defaults(func=cmd_analyze)
 
     p_make_lut = sub.add_parser("make-lut")

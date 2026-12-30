@@ -37,6 +37,8 @@ STRONG_BEAT_PERCENTILE = 65
 
 
 def _compute_strength(y: np.ndarray, sr: int, beat_times: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+    if len(beat_times) == 0:  # ambient music with no detectable pulse
+        return np.zeros(0), np.zeros(0, dtype=bool)
     onset_env = librosa.onset.onset_strength(y=y, sr=sr)
     onset_times = librosa.times_like(onset_env, sr=sr)
     raw = np.interp(beat_times, onset_times, onset_env)

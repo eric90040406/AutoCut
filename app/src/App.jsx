@@ -11,6 +11,7 @@ const api = typeof window !== "undefined" ? window.api : null;
 const DEMO = typeof window !== "undefined" && new URLSearchParams(window.location.search).has("demo");
 
 const STYLES = [
+  { id: "natural", label: "自然", filter: (i) => `saturate(${1 + 0.04 * i}) contrast(${1 + 0.02 * i})` },
   { id: "cinema", label: "電影暖色", filter: (i) => `sepia(${0.35 * i}) saturate(${1 + 0.25 * i}) contrast(${1 + 0.08 * i}) hue-rotate(${-8 * i}deg)` },
   { id: "clean", label: "清透", filter: (i) => `saturate(${1 + 0.1 * i}) brightness(${1 + 0.05 * i}) contrast(${1 + 0.03 * i})` },
   { id: "vivid", label: "鮮豔", filter: (i) => `saturate(${1 + 0.55 * i}) contrast(${1 + 0.12 * i})` },
@@ -18,6 +19,16 @@ const STYLES = [
   { id: "original", label: "原片", filter: () => "none" },
 ];
 const ASPECTS = ["16:9", "9:16", "1:1"];
+const MODES = [
+  { id: "mainstone", label: "Mainstone 自然風", desc: "長鏡頭・硬切・自然聲・少特效" },
+  { id: "montage", label: "卡點蒙太奇", desc: "每拍一切・強拍轉場" },
+];
+const ACTS = [["opening", "開場"], ["main", "主體"], ["closing", "收尾"]];
+const DEFAULT_SETTINGS = {
+  mode: "mainstone", aspect: "16:9", style: "natural", style_intensity: 1,
+  shot_seconds: 4.5, natural_db: -18, music_db: 0, letterbox: true,
+  subtitles_enabled: false,
+};
 
 function basename(p) { return (p || "").split(/[\\/]/).pop(); }
 function fmt(t) {
@@ -52,11 +63,11 @@ function demoProject() {
   const clips = ["surf_waiao_morning.mp4", "jinzun_left.mp4", "drone_coast.mp4", "gopro_barrel.mp4", "sunset_paddle.mp4"];
   const slots = [];
   let t = 0.5;
-  for (let i = 0; i < 16; i++) {
-    const dur = i % 4 === 3 ? 1.0 : 0.5;
+  for (let i = 0; i < 8; i++) {
+    const dur = 4.5;
     slots.push({
-      slot_start: t, slot_end: t + dur, chosen: 0,
-      transition_in: i % 4 === 0 && i > 0 ? "fadewhite" : null,
+      slot_start: t, slot_end: t + dur, chosen: 0, transition_in: null,
+      act: i < 2 ? "opening" : i > 5 ? "closing" : "main",
       candidates: clips.map((c, k) => ({
         clip_path: c, in_time: (i * 1.7 + k * 3.1) % 40, out_time: ((i * 1.7 + k * 3.1) % 40) + dur,
         score: 0.92 - k * 0.07,
@@ -73,8 +84,8 @@ function demoProject() {
     waveform: Array.from({ length: 300 }, (_, i) =>
       Math.min(1, Math.abs(Math.sin(i / 9)) * 0.7 + Math.abs(Math.sin(i / 3.7)) * 0.45)),
     slots,
-    settings: { aspect: "16:9", style: "cinema", style_intensity: 1 },
-    subtitles: [{ start: 1.0, end: 3.0, text: "跨年連假，宜蘭浪況看起來不錯" }],
+    settings: { ...DEFAULT_SETTINGS },
+    subtitles: [],
   };
 }
 
@@ -91,10 +102,12 @@ export default function App() {
   const [outputPath, setOutputPath] = useState(null);
   const [playhead, setPlayhead] = useState(0);
   const [dragOver, setDragOver] = useState(false);
+  const [pendingMode, setPendingMode] = useState("mainstone");
+  const [pendingShot, setPendingShot] = useState(4.5);
   const videoRef = useRef(null);
   const saveTimer = useRef(null);
 
-  const settings = project?.settings || { aspect: "16:9", style: "cinema", style_intensity: 1 };
+  const settings = { ...DEFAULT_SETTINGS, ...(project?.settings || {}) };
   const duration = project?.duration || project?.slots?.at(-1)?.slot_end || 0;
   const slot = project?.slots?.[selected];
   const styleDef = STYLES.find((s) => s.id === settings.style) || STYLES[0];
@@ -150,7 +163,7 @@ export default function App() {
     if (!api || !clips.length || !music) return;
     setBusy("analyze"); setError(null); setProgress("偵測節拍…");
     try {
-      const res = await api.analyze(clips.map((c) => c.path), music);
+      const res = await api.analyze(clips.map((c) => c.path), music, pendingMode, pendingShot);
       setProject(res.project);
       setClips(res.project.clips);
       setSelected(0);
@@ -187,6 +200,33 @@ export default function App() {
     updateProject({ ...project, slots });
   }
 
+  function switchMode(mode) {
+    setPendingMode(mode);
+    if (!project) return;
+    // Slot structure (long shots vs beat cuts) is built at analyze time;
+    // switching mode applies defaults now and rebuilds on re-analyze.
+    const defaults = mode === "mainstone"
+      ? { style: "natural", natural_db: -18, music_db: 0, letterbox: true, subtitles_enabled: false }
+      : { style: "cinema", natural_db: 0, music_db: -15, letterbox: false, subtitles_enabled: true };
+    patchSettings({ mode, ...defaults });
+  }
+  function setAct(act) {
+    const slots = project.slots.map((s, i) => (i === selected ? { ...s, act } : s));
+    updateProject({ ...project, slots }, { stale: false });
+  }
+  function moveSlot(dir) {
+    const j = selected + dir;
+    if (j < 0 || j >= project.slots.length) return;
+    const slots = project.slots.map((s) => ({ ...s }));
+    // Swap contents, keep timings: order changes, music timeline doesn't.
+    const keep = ({ slot_start, slot_end }) => ({ slot_start, slot_end });
+    const a = { ...slots[selected], ...keep(slots[j]) };
+    const b = { ...slots[j], ...keep(slots[selected]) };
+    slots[selected] = b; slots[j] = a;
+    updateProject({ ...project, slots });
+    setSelected(j);
+  }
+
   function seek(t) {
     setPlayhead(t);
     if (videoRef.current) videoRef.current.currentTime = t;
@@ -210,7 +250,7 @@ export default function App() {
       <header className="topbar">
         <div className="brand">AutoCut <span>自動剪輯工作室</span></div>
         <div className="topbar-actions">
-          {project && <span className="meta">{project.tempo_bpm?.toFixed(0)} BPM ・ {filled}/{project.slots.length} 卡點 ・ 已自動存檔</span>}
+          {project && <span className="meta">{settings.mode === "mainstone" ? "Mainstone 自然風" : "卡點蒙太奇"} ・ {filled}/{project.slots.length} 鏡頭 ・ 已自動存檔</span>}
           <button className="primary" disabled={!clips.length || !music || busy} onClick={analyze}>
             {busy === "analyze" ? "分析中…" : project ? "重新分析" : "開始自動剪輯"}
           </button>
@@ -270,7 +310,8 @@ export default function App() {
             ) : (
               <div className="preview-empty">加入素材與音樂後，<br />這裡會即時播放自動剪好的粗剪</div>
             )}
-            {activeCue?.text && <div className="cue-overlay">{activeCue.text}</div>}
+            {settings.letterbox && <><div className="letterbox-bar top" /><div className="letterbox-bar bottom" /></>}
+            {settings.subtitles_enabled && activeCue?.text && <div className="cue-overlay">{activeCue.text}</div>}
           </div>
           <div className="stage-bar">
             <span>{fmt(playhead)} / {fmt(duration)}</span>
@@ -285,8 +326,16 @@ export default function App() {
           {slot && (
             <div className="candidates">
               <div className="candidates-head">
-                卡點 #{selected + 1}・{slot.slot_start.toFixed(2)}s–{slot.slot_end.toFixed(2)}s
-                {slot.transition_in && <span className="badge">強拍轉場</span>}
+                鏡頭 #{selected + 1}・{slot.slot_start.toFixed(1)}s–{slot.slot_end.toFixed(1)}s
+                {slot.act && <span className="badge">{ACTS.find(([a]) => a === slot.act)?.[1]}</span>}
+                {settings.mode === "montage" && slot.transition_in && <span className="badge">強拍轉場</span>}
+                <span className="act-switch">
+                  {ACTS.map(([a, label]) => (
+                    <button key={a} className={slot.act === a ? "on" : ""} onClick={() => setAct(a)}>{label}</button>
+                  ))}
+                  <button title="往前移" onClick={() => moveSlot(-1)}>←</button>
+                  <button title="往後移" onClick={() => moveSlot(1)}>→</button>
+                </span>
                 <span className="hint">點候選即換片</span>
               </div>
               <div className="filmstrip">
@@ -304,7 +353,49 @@ export default function App() {
         </section>
 
         <aside className="inspector">
-          <h3>風格</h3>
+          <h3>剪輯模式</h3>
+          <div className="mode-switch">
+            {MODES.map((m) => (
+              <button key={m.id} className={(project ? settings.mode : pendingMode) === m.id ? "on" : ""}
+                onClick={() => switchMode(m.id)}>
+                <strong>{m.label}</strong><small>{m.desc}</small>
+              </button>
+            ))}
+          </div>
+          {project && settings.analyzed_mode && settings.mode !== settings.analyzed_mode && (
+            <p className="warn">模式已切換，按「重新分析」套用新的切點結構。</p>
+          )}
+          <label className="slider-row">鏡頭長度
+            <input type="range" min="3" max="6" step="0.5"
+              value={project ? settings.shot_seconds : pendingShot}
+              onChange={(e) => { const v = Number(e.target.value); setPendingShot(v);
+                if (project) patchSettings({ shot_seconds: v }); }} />
+            <span>{(project ? settings.shot_seconds : pendingShot).toFixed(1)}s</span>
+          </label>
+          <label className="slider-row">自然聲
+            <input type="range" min="-36" max="0" step="1" disabled={!project}
+              value={settings.natural_db}
+              onChange={(e) => patchSettings({ natural_db: Number(e.target.value) })} />
+            <span>{settings.natural_db}dB</span>
+          </label>
+          <label className="slider-row">音樂
+            <input type="range" min="-24" max="6" step="1" disabled={!project}
+              value={settings.music_db}
+              onChange={(e) => patchSettings({ music_db: Number(e.target.value) })} />
+            <span>{settings.music_db}dB</span>
+          </label>
+          <label className="check-row">
+            <input type="checkbox" disabled={!project} checked={!!settings.letterbox}
+              onChange={(e) => patchSettings({ letterbox: e.target.checked })} />
+            電影黑邊（letterbox）
+          </label>
+          <label className="check-row">
+            <input type="checkbox" disabled={!project} checked={!!settings.subtitles_enabled}
+              onChange={(e) => patchSettings({ subtitles_enabled: e.target.checked })} />
+            顯示字幕
+          </label>
+
+          <h3>調色</h3>
           <div className="style-grid">
             {STYLES.map((s) => (
               <button key={s.id} className={settings.style === s.id ? "on" : ""} disabled={!project}
@@ -323,7 +414,7 @@ export default function App() {
 
           <h3>字幕</h3>
           <button className="wide" disabled={!project} onClick={addSubtitle}>
-            ＋ 在目前卡點加字幕
+            ＋ 在目前鏡頭加字幕
           </button>
           <div className="cue-list">
             {(project?.subtitles || []).map((cue, i) => (
@@ -385,7 +476,7 @@ function Timeline({ project, duration, selected, playhead, onSelect, onSeek }) {
                        background: cand ? gradientFor(cand.clip_path) : undefined }}
               onClick={(e) => { e.stopPropagation(); onSelect(i); }}
               title={`#${i + 1} ${s.slot_start.toFixed(2)}s ${cand ? basename(cand.clip_path) : "無素材"}`}>
-              <span>{i + 1}</span>
+              <span>{i + 1}{s.act ? `・${ACTS.find(([a]) => a === s.act)?.[1]}` : ""}</span>
             </button>
           );
         })}

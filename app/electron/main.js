@@ -194,10 +194,11 @@ ipcMain.handle("dialog:selectMusic", async () => {
   return result.canceled ? null : result.filePaths[0];
 });
 
-ipcMain.handle("pipeline:analyze", async (_event, { clips, music }) => {
+ipcMain.handle("pipeline:analyze", async (_event, { clips, music, mode, shotSeconds }) => {
   const projectPath = AUTOSAVE_PATH();
   const finalEvent = await runService(
-    ["analyze", "--clips", ...clips, "--music", music, "--project", projectPath],
+    ["analyze", "--clips", ...clips, "--music", music, "--project", projectPath,
+     "--mode", mode || "mainstone", "--shot-seconds", String(shotSeconds || 4.5)],
     (evt) => mainWindow.webContents.send("pipeline:progress", evt)
   );
   return finalEvent;

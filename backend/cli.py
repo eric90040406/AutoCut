@@ -28,6 +28,8 @@ def main() -> None:
     parser.add_argument("--ffmpeg", default="ffmpeg", help="path to the ffmpeg binary")
     parser.add_argument("--aspect", choices=["16:9", "9:16", "1:1"], default="16:9")
     parser.add_argument("--preview", action="store_true", help="half-res ultrafast rough cut")
+    parser.add_argument("--mode", choices=["mainstone", "montage"], default="mainstone")
+    parser.add_argument("--shot-seconds", type=float, default=4.5)
     args = parser.parse_args()
 
     clip_paths = sorted(glob.glob(args.clips))
@@ -50,7 +52,7 @@ def main() -> None:
     scored = combine_scores(analyses)
 
     print("[4/5] building edit decision list")
-    slots = build_slots(beats, scored)
+    slots = build_slots(beats, scored, mode=args.mode, shot_seconds=args.shot_seconds)
     filled = sum(1 for s in slots if s.candidates)
     print(f"      {filled}/{len(slots)} slots filled")
 
@@ -58,10 +60,14 @@ def main() -> None:
     if lut_path is None:
         os.makedirs(args.work_dir, exist_ok=True)
         lut_path = os.path.join(args.work_dir, "teal_orange_placeholder.cube")
-        write_cube(lut_path)
+        write_cube(lut_path, intensity=0.15 if args.mode=='mainstone' else 1.0)
 
     print(f"[5/5] assembling output -> {args.out}")
-    assemble(slots, args.music, lut_path, args.out, args.work_dir, ffmpeg_bin=args.ffmpeg, aspect=args.aspect, preview=args.preview)
+    mainstone = args.mode == "mainstone"
+    assemble(slots, args.music, lut_path, args.out, args.work_dir, ffmpeg_bin=args.ffmpeg,
+             aspect=args.aspect, preview=args.preview,
+             natural_db=-18.0 if mainstone else 0.0, music_db=0.0 if mainstone else -15.0,
+             letterbox=mainstone, hard_cuts_only=mainstone)
     print("done")
 
 

@@ -22,6 +22,8 @@ class BeatResult:
     interval_cv: float  # coefficient of variation of beat intervals
     strength: np.ndarray  # 0..1 per beat_times entry, onset energy at that instant
     is_strong: np.ndarray  # bool per beat_times entry (PRD 4.7 transition grading)
+    duration: float = 0.0  # music length in seconds
+    waveform: np.ndarray = None  # 0..1 peak envelope (~600 buckets) for the timeline UI
 
 
 # Above this coefficient of variation, beat intervals are considered too
@@ -54,8 +56,20 @@ def _compute_strength(y: np.ndarray, sr: int, beat_times: np.ndarray) -> tuple[n
     return strength, is_strong
 
 
+def _waveform_peaks(y: np.ndarray, buckets: int = 600) -> np.ndarray:
+    if len(y) == 0:
+        return np.zeros(0)
+    edges = np.linspace(0, len(y), min(buckets, len(y)) + 1).astype(int)
+    peaks = np.array([np.max(np.abs(y[edges[i]:edges[i+1]])) if edges[i+1] > edges[i] else 0.0
+                      for i in range(len(edges) - 1)])
+    m = peaks.max()
+    return peaks / m if m > 1e-8 else peaks
+
+
 def detect_beats(audio_path: str) -> BeatResult:
     y, sr = librosa.load(audio_path, sr=None, mono=True)
+    duration = float(len(y) / sr) if sr else 0.0
+    waveform = _waveform_peaks(y)
     tempo, beat_frames = librosa.beat.beat_track(y=y, sr=sr)
     beat_times = librosa.frames_to_time(beat_frames, sr=sr)
 
@@ -69,6 +83,8 @@ def detect_beats(audio_path: str) -> BeatResult:
             interval_cv=float("inf"),
             strength=strength,
             is_strong=is_strong,
+            duration=duration,
+            waveform=waveform,
         )
 
     intervals = np.diff(beat_times)
@@ -83,4 +99,6 @@ def detect_beats(audio_path: str) -> BeatResult:
         interval_cv=cv,
         strength=strength,
         is_strong=is_strong,
+        duration=duration,
+        waveform=waveform,
     )

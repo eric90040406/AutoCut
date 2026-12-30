@@ -1,97 +1,396 @@
-import React, { useState } from "react";
-import ImportScreen from "./screens/ImportScreen.jsx";
-import ProgressScreen from "./screens/ProgressScreen.jsx";
-import ReviewScreen from "./screens/ReviewScreen.jsx";
-import DoneScreen from "./screens/DoneScreen.jsx";
+import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 
-// Deliberately a flat, one-way screen sequence (import -> analyze ->
-// review -> render -> done): V1 has no project save/resume (Q18), so
-// there is nothing to route back to -- starting over just re-mounts App.
+// AutoCut Studio: one screen, no wizard.
+//   left   media bin (drag & drop clips + music)
+//   center preview player (rough-cut proxy, regenerated on edit)
+//   right  style / aspect / subtitles for the selected moment
+//   bottom timeline: waveform + beat markers + slot blocks; click a block,
+//          pick a candidate from the filmstrip, preview updates.
+
+const api = typeof window !== "undefined" ? window.api : null;
+const DEMO = typeof window !== "undefined" && new URLSearchParams(window.location.search).has("demo");
+
+const STYLES = [
+  { id: "cinema", label: "電影暖色", filter: (i) => `sepia(${0.35 * i}) saturate(${1 + 0.25 * i}) contrast(${1 + 0.08 * i}) hue-rotate(${-8 * i}deg)` },
+  { id: "clean", label: "清透", filter: (i) => `saturate(${1 + 0.1 * i}) brightness(${1 + 0.05 * i}) contrast(${1 + 0.03 * i})` },
+  { id: "vivid", label: "鮮豔", filter: (i) => `saturate(${1 + 0.55 * i}) contrast(${1 + 0.12 * i})` },
+  { id: "mono", label: "黑白", filter: (i) => `grayscale(${i}) contrast(${1 + 0.15 * i})` },
+  { id: "original", label: "原片", filter: () => "none" },
+];
+const ASPECTS = ["16:9", "9:16", "1:1"];
+
+function basename(p) { return (p || "").split(/[\\/]/).pop(); }
+function fmt(t) {
+  if (!isFinite(t)) return "0:00";
+  const m = Math.floor(t / 60), s = Math.floor(t % 60);
+  return `${m}:${String(s).padStart(2, "0")}`;
+}
+function fileUrl(p) { return "file:///" + String(p).replace(/\\/g, "/").replace(/^\/+/, ""); }
+
+// Deterministic gradient stand-in when no thumbnail is available (demo mode,
+// or before ffmpeg returns) so the layout never collapses.
+function gradientFor(seed) {
+  let h = 0;
+  for (const c of String(seed)) h = (h * 31 + c.charCodeAt(0)) % 360;
+  return `linear-gradient(135deg, hsl(${h} 55% 32%), hsl(${(h + 70) % 360} 65% 18%))`;
+}
+
+function Thumb({ clipPath, time = 0.5, className = "thumb" }) {
+  const [src, setSrc] = useState(null);
+  useEffect(() => {
+    let alive = true;
+    if (api && clipPath && !DEMO) {
+      api.getThumbnail(clipPath, time).then((p) => alive && setSrc(fileUrl(p))).catch(() => {});
+    }
+    return () => { alive = false; };
+  }, [clipPath, time]);
+  if (src) return <img className={className} src={src} alt="" draggable={false} />;
+  return <div className={className} style={{ background: gradientFor(clipPath + time) }} />;
+}
+
+function demoProject() {
+  const clips = ["surf_waiao_morning.mp4", "jinzun_left.mp4", "drone_coast.mp4", "gopro_barrel.mp4", "sunset_paddle.mp4"];
+  const slots = [];
+  let t = 0.5;
+  for (let i = 0; i < 16; i++) {
+    const dur = i % 4 === 3 ? 1.0 : 0.5;
+    slots.push({
+      slot_start: t, slot_end: t + dur, chosen: 0,
+      transition_in: i % 4 === 0 && i > 0 ? "fadewhite" : null,
+      candidates: clips.map((c, k) => ({
+        clip_path: c, in_time: (i * 1.7 + k * 3.1) % 40, out_time: ((i * 1.7 + k * 3.1) % 40) + dur,
+        score: 0.92 - k * 0.07,
+      })),
+    });
+    t += dur;
+  }
+  return {
+    version: 2, music_path: "summer_drive.mp3", clip_paths: clips,
+    clips: clips.map((path, i) => ({ path, duration: 38 + i * 17 })),
+    tempo_bpm: 120, beat_confident: true, duration: t + 0.5,
+    beat_times: slots.map((s) => s.slot_start),
+    beat_strength: slots.map((_, i) => (i % 4 === 0 ? 0.95 : 0.45)),
+    waveform: Array.from({ length: 300 }, (_, i) =>
+      Math.min(1, Math.abs(Math.sin(i / 9)) * 0.7 + Math.abs(Math.sin(i / 3.7)) * 0.45)),
+    slots,
+    settings: { aspect: "16:9", style: "cinema", style_intensity: 1 },
+    subtitles: [{ start: 1.0, end: 3.0, text: "跨年連假，宜蘭浪況看起來不錯" }],
+  };
+}
+
 export default function App() {
-  const [screen, setScreen] = useState("import");
-  const [project, setProject] = useState(null);
-  const [beatWarning, setBeatWarning] = useState(false);
-  const [outputPath, setOutputPath] = useState(null);
+  const [clips, setClips] = useState(DEMO ? demoProject().clips : []);
+  const [music, setMusic] = useState(DEMO ? "summer_drive.mp3" : null);
+  const [project, setProject] = useState(DEMO ? demoProject() : null);
+  const [selected, setSelected] = useState(2);
+  const [busy, setBusy] = useState(null); // 'analyze' | 'preview' | 'render'
+  const [progress, setProgress] = useState("");
   const [error, setError] = useState(null);
-  const [grading, setGrading] = useState({ lutIntensity: 1, grain: 1, vignette: 1 });
-  const [subtitles, setSubtitles] = useState([]);
+  const [previewPath, setPreviewPath] = useState(null);
+  const [previewStale, setPreviewStale] = useState(false);
+  const [outputPath, setOutputPath] = useState(null);
+  const [playhead, setPlayhead] = useState(0);
+  const [dragOver, setDragOver] = useState(false);
+  const videoRef = useRef(null);
+  const saveTimer = useRef(null);
 
-  function startOver() {
-    setScreen("import");
-    setProject(null);
-    setBeatWarning(false);
-    setOutputPath(null);
-    setError(null);
-    setGrading({ lutIntensity: 1, grain: 1, vignette: 1 });
-    setSubtitles([]);
+  const settings = project?.settings || { aspect: "16:9", style: "cinema", style_intensity: 1 };
+  const duration = project?.duration || project?.slots?.at(-1)?.slot_end || 0;
+  const slot = project?.slots?.[selected];
+  const styleDef = STYLES.find((s) => s.id === settings.style) || STYLES[0];
+
+  // Restore autosaved project on launch.
+  useEffect(() => {
+    if (!api || DEMO) return;
+    api.loadProject().then((p) => {
+      if (p && p.slots) {
+        setProject(p);
+        setClips(p.clips || (p.clip_paths || []).map((path) => ({ path, duration: null })));
+        setMusic(p.music_path);
+        setPreviewStale(true);
+      }
+    }).catch(() => {});
+    const off = api.onProgress((evt) => {
+      if (evt.event === "progress") setProgress(evt.message || evt.stage || "");
+    });
+    return off;
+  }, []);
+
+  // Autosave every edit (debounced): closing the app loses nothing.
+  const updateProject = useCallback((next, { stale = true } = {}) => {
+    setProject(next);
+    if (stale) setPreviewStale(true);
+    if (api && !DEMO) {
+      clearTimeout(saveTimer.current);
+      saveTimer.current = setTimeout(() => api.saveProject(next).catch(() => {}), 400);
+    }
+  }, []);
+
+  const patchSettings = (patch) =>
+    updateProject({ ...project, settings: { ...settings, ...patch } });
+
+  async function addClips(paths) {
+    const fresh = paths.filter((p) => !clips.some((c) => c.path === p));
+    setClips([...clips, ...fresh.map((path) => ({ path, duration: null }))]);
+  }
+  async function pickClips() { if (api) addClips(await api.selectClips()); }
+  async function pickMusic() { if (api) { const p = await api.selectMusic(); if (p) setMusic(p); } }
+
+  function onDrop(e) {
+    e.preventDefault(); setDragOver(false);
+    const files = [...e.dataTransfer.files];
+    const paths = files.map((f) => (api ? api.pathForFile(f) : f.name));
+    const audio = paths.filter((p) => /\.(mp3|wav|m4a|flac|aac)$/i.test(p));
+    const video = paths.filter((p) => /\.(mp4|mov|mkv|avi|webm)$/i.test(p));
+    if (video.length) addClips(video);
+    if (audio.length) setMusic(audio[0]);
   }
 
+  async function analyze() {
+    if (!api || !clips.length || !music) return;
+    setBusy("analyze"); setError(null); setProgress("偵測節拍…");
+    try {
+      const res = await api.analyze(clips.map((c) => c.path), music);
+      setProject(res.project);
+      setClips(res.project.clips);
+      setSelected(0);
+      await makePreview(res.project);
+    } catch (err) { setError(String(err.message || err)); }
+    setBusy(null); setProgress("");
+  }
+
+  async function makePreview(proj = project) {
+    if (!api || !proj) return;
+    setBusy("preview"); setProgress("組裝預覽…");
+    try {
+      const res = await api.preview(proj);
+      setPreviewPath(res.output_path + "?t=" + Date.now());
+      setPreviewStale(false);
+    } catch (err) { setError(String(err.message || err)); }
+    setBusy(null); setProgress("");
+  }
+
+  async function render() {
+    if (!api || !project) return;
+    setBusy("render"); setError(null); setProgress("輸出成品中…");
+    try {
+      const res = await api.render(project);
+      setOutputPath(res.output_path);
+      const saved = await api.saveOutput(res.output_path);
+      if (saved) setOutputPath(saved);
+    } catch (err) { setError(String(err.message || err)); }
+    setBusy(null); setProgress("");
+  }
+
+  function chooseCandidate(ci) {
+    const slots = project.slots.map((s, i) => (i === selected ? { ...s, chosen: ci } : s));
+    updateProject({ ...project, slots });
+  }
+
+  function seek(t) {
+    setPlayhead(t);
+    if (videoRef.current) videoRef.current.currentTime = t;
+    const idx = project?.slots.findIndex((s) => t >= s.slot_start && t < s.slot_end);
+    if (idx >= 0) setSelected(idx);
+  }
+
+  function addSubtitle() {
+    const start = Math.round((slot ? slot.slot_start : playhead) * 10) / 10;
+    const cues = [...(project.subtitles || []), { start, end: start + 2, text: "" }]
+      .sort((a, b) => a.start - b.start);
+    updateProject({ ...project, subtitles: cues });
+  }
+
+  const activeCue = (project?.subtitles || []).find((c) => playhead >= c.start && playhead < c.end);
+  const filled = project ? project.slots.filter((s) => s.candidates.length).length : 0;
+
   return (
-    <div className="app">
-      <header className="app-header">
-        <h1>AI 自動剪輯</h1>
+    <div className="studio" onDragOver={(e) => { e.preventDefault(); setDragOver(true); }}
+         onDragLeave={() => setDragOver(false)} onDrop={onDrop}>
+      <header className="topbar">
+        <div className="brand">AutoCut <span>自動剪輯工作室</span></div>
+        <div className="topbar-actions">
+          {project && <span className="meta">{project.tempo_bpm?.toFixed(0)} BPM ・ {filled}/{project.slots.length} 卡點 ・ 已自動存檔</span>}
+          <button className="primary" disabled={!clips.length || !music || busy} onClick={analyze}>
+            {busy === "analyze" ? "分析中…" : project ? "重新分析" : "開始自動剪輯"}
+          </button>
+          <button disabled={!project || busy} onClick={() => makePreview()}>
+            {busy === "preview" ? "預覽組裝中…" : previewStale ? "更新預覽 ●" : "更新預覽"}
+          </button>
+          <button className="primary" disabled={!project || busy} onClick={render}>
+            {busy === "render" ? "輸出中…" : "輸出成品"}
+          </button>
+        </div>
       </header>
 
-      {error && (
-        <div className="error-banner">
-          發生錯誤：{error}
-          <button onClick={startOver}>重新開始</button>
-        </div>
-      )}
+      {error && <div className="error-banner">發生錯誤：{error}<button onClick={() => setError(null)}>關閉</button></div>}
+      {busy && <div className="progress-line"><div className="spinner" />{progress || "處理中…"}</div>}
+      {outputPath && !busy && <div className="done-line">成品已輸出：{outputPath}</div>}
 
-      {screen === "import" && (
-        <ImportScreen
-          onSubmit={(clips, music) => {
-            setError(null);
-            setScreen("analyzing");
-            window.api
-              .analyze(clips, music)
-              .then((result) => {
-                setBeatWarning(!result.project.beat_confident);
-                setProject(result.project);
-                setScreen("review");
-              })
-              .catch((err) => {
-                setError(err.message || String(err));
-                setScreen("import");
-              });
-          }}
-        />
-      )}
+      <main className="workspace">
+        <aside className={`bin ${dragOver ? "drag-over" : ""}`}>
+          <h3>素材</h3>
+          <button className="wide" onClick={pickClips}>＋ 加入影片（或拖放進來）</button>
+          <div className="clip-list">
+            {clips.map((c) => (
+              <div className="clip-card" key={c.path}>
+                <Thumb clipPath={c.path} time={1} className="clip-thumb" />
+                <div className="clip-meta">
+                  <span className="clip-name" title={c.path}>{basename(c.path)}</span>
+                  <span>{c.duration ? fmt(c.duration) : ""}</span>
+                </div>
+                <button className="icon" title="移除"
+                  onClick={() => setClips(clips.filter((x) => x.path !== c.path))}>✕</button>
+              </div>
+            ))}
+            {!clips.length && <p className="hint">把衝浪/運動素材拖進視窗，<br />再選一首音樂，按「開始自動剪輯」。</p>}
+          </div>
+          <h3>音樂</h3>
+          <button className="wide" onClick={pickMusic}>{music ? "更換音樂" : "＋ 選擇音樂"}</button>
+          {music && <p className="music-name" title={music}>♪ {basename(music)}</p>}
+          {project && !project.beat_confident && (
+            <p className="warn">這首音樂節奏不夠明顯，卡點可能不理想，建議換節奏感強一點的。</p>
+          )}
+        </aside>
 
-      {screen === "analyzing" && <ProgressScreen title="分析素材中" />}
+        <section className="stage">
+          <div className={`preview-frame aspect-${settings.aspect.replace(":", "-")}`}>
+            {previewPath ? (
+              <video ref={videoRef} src={fileUrl(previewPath.split("?")[0]) + "?" + previewPath.split("?")[1]}
+                controls playsInline
+                style={{ filter: styleDef.filter(settings.style_intensity) }}
+                onTimeUpdate={(e) => setPlayhead(e.target.currentTime)} />
+            ) : slot?.candidates?.length ? (
+              <div className="preview-still"
+                style={{ background: gradientFor(slot.candidates[slot.chosen].clip_path),
+                         filter: styleDef.filter(settings.style_intensity) }}>
+                <span>{basename(slot.candidates[slot.chosen].clip_path)}</span>
+                <small>{previewStale ? "按「更新預覽」播放粗剪" : "預覽"}</small>
+              </div>
+            ) : (
+              <div className="preview-empty">加入素材與音樂後，<br />這裡會即時播放自動剪好的粗剪</div>
+            )}
+            {activeCue?.text && <div className="cue-overlay">{activeCue.text}</div>}
+          </div>
+          <div className="stage-bar">
+            <span>{fmt(playhead)} / {fmt(duration)}</span>
+            <div className="aspect-switch">
+              {ASPECTS.map((a) => (
+                <button key={a} className={settings.aspect === a ? "on" : ""}
+                  disabled={!project} onClick={() => patchSettings({ aspect: a })}>{a}</button>
+              ))}
+            </div>
+          </div>
 
-      {screen === "review" && project && (
-        <ReviewScreen
-          project={project}
-          beatWarning={beatWarning}
-          onChangeProject={setProject}
-          grading={grading}
-          onChangeGrading={setGrading}
-          subtitles={subtitles}
-          onChangeSubtitles={setSubtitles}
-          onRender={() => {
-            setError(null);
-            setScreen("rendering");
-            window.api
-              .render(project, grading, subtitles)
-              .then((result) => {
-                setOutputPath(result.output_path);
-                setScreen("done");
-              })
-              .catch((err) => {
-                setError(err.message || String(err));
-                setScreen("review");
-              });
-          }}
-        />
-      )}
+          {slot && (
+            <div className="candidates">
+              <div className="candidates-head">
+                卡點 #{selected + 1}・{slot.slot_start.toFixed(2)}s–{slot.slot_end.toFixed(2)}s
+                {slot.transition_in && <span className="badge">強拍轉場</span>}
+                <span className="hint">點候選即換片</span>
+              </div>
+              <div className="filmstrip">
+                {slot.candidates.map((cand, ci) => (
+                  <button key={ci} className={`cand ${ci === slot.chosen ? "chosen" : ""}`}
+                    onClick={() => chooseCandidate(ci)} title={basename(cand.clip_path)}>
+                    <Thumb clipPath={cand.clip_path} time={(cand.in_time + cand.out_time) / 2} className="cand-thumb" />
+                    <span>{basename(cand.clip_path)}</span>
+                  </button>
+                ))}
+                {!slot.candidates.length && <p className="hint">這段沒有合適素材（素材太短或都被用完了）</p>}
+              </div>
+            </div>
+          )}
+        </section>
 
-      {screen === "rendering" && <ProgressScreen title="輸出影片中" />}
+        <aside className="inspector">
+          <h3>風格</h3>
+          <div className="style-grid">
+            {STYLES.map((s) => (
+              <button key={s.id} className={settings.style === s.id ? "on" : ""} disabled={!project}
+                onClick={() => patchSettings({ style: s.id })}>
+                <span className="style-swatch" style={{ background: gradientFor("style" + s.id), filter: s.filter(1) }} />
+                {s.label}
+              </button>
+            ))}
+          </div>
+          <label className="slider-row">強度
+            <input type="range" min="0" max="100" disabled={!project}
+              value={Math.round(settings.style_intensity * 100)}
+              onChange={(e) => patchSettings({ style_intensity: Number(e.target.value) / 100 })} />
+            <span>{Math.round(settings.style_intensity * 100)}%</span>
+          </label>
 
-      {screen === "done" && (
-        <DoneScreen outputPath={outputPath} onStartOver={startOver} />
-      )}
+          <h3>字幕</h3>
+          <button className="wide" disabled={!project} onClick={addSubtitle}>
+            ＋ 在目前卡點加字幕
+          </button>
+          <div className="cue-list">
+            {(project?.subtitles || []).map((cue, i) => (
+              <div className="cue-row" key={i}>
+                <button className="cue-time" onClick={() => seek(cue.start)}>{fmt(cue.start)}</button>
+                <input value={cue.text} placeholder="字幕文字"
+                  onChange={(e) => {
+                    const cues = project.subtitles.map((c, k) => k === i ? { ...c, text: e.target.value } : c);
+                    updateProject({ ...project, subtitles: cues });
+                  }} />
+                <button className="icon" onClick={() =>
+                  updateProject({ ...project, subtitles: project.subtitles.filter((_, k) => k !== i) })}>✕</button>
+              </div>
+            ))}
+          </div>
+          <p className="hint">專案會自動存檔，關掉重開繼續剪。<br />預覽是低解析粗剪，輸出才是完整畫質。</p>
+        </aside>
+      </main>
+
+      <footer className="timeline-wrap">
+        {project ? (
+          <Timeline project={project} duration={duration} selected={selected}
+            playhead={playhead} onSelect={(i) => { setSelected(i); seek(project.slots[i].slot_start); }}
+            onSeek={seek} />
+        ) : (
+          <div className="timeline-empty">時間軸會在分析完成後出現：音樂波形、節拍、每個卡點的畫面</div>
+        )}
+      </footer>
+    </div>
+  );
+}
+
+function Timeline({ project, duration, selected, playhead, onSelect, onSeek }) {
+  const ref = useRef(null);
+  const wave = project.waveform?.length ? project.waveform : [];
+  function clickSeek(e) {
+    const rect = ref.current.getBoundingClientRect();
+    onSeek(Math.max(0, Math.min(duration, ((e.clientX - rect.left) / rect.width) * duration)));
+  }
+  return (
+    <div className="timeline" ref={ref} onClick={clickSeek}>
+      <div className="waveform">
+        {wave.map((v, i) => <span key={i} style={{ height: `${Math.max(8, v * 100)}%` }} />)}
+      </div>
+      <div className="beat-row">
+        {(project.beat_times || []).map((t, i) => (
+          <span key={i} className={(project.beat_strength?.[i] || 0) > 0.8 ? "beat strong" : "beat"}
+            style={{ left: `${(t / duration) * 100}%` }} />
+        ))}
+      </div>
+      <div className="slot-row">
+        {project.slots.map((s, i) => {
+          const cand = s.candidates[s.chosen];
+          return (
+            <button key={i}
+              className={`slot-block ${i === selected ? "selected" : ""} ${cand ? "" : "empty"}`}
+              style={{ left: `${(s.slot_start / duration) * 100}%`,
+                       width: `${Math.max(0.8, ((s.slot_end - s.slot_start) / duration) * 100)}%`,
+                       background: cand ? gradientFor(cand.clip_path) : undefined }}
+              onClick={(e) => { e.stopPropagation(); onSelect(i); }}
+              title={`#${i + 1} ${s.slot_start.toFixed(2)}s ${cand ? basename(cand.clip_path) : "無素材"}`}>
+              <span>{i + 1}</span>
+            </button>
+          );
+        })}
+      </div>
+      <div className="playhead" style={{ left: `${duration ? (playhead / duration) * 100 : 0}%` }} />
     </div>
   );
 }

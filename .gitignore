@@ -23,3 +23,6 @@ backend/tests/*.cube
 
 # Local tool config
 .claude/
+
+# Local demo output (screenshots/sample renders)
+demo/

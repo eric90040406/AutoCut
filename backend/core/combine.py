@@ -18,7 +18,8 @@ from .scoring import ClipAnalysis
 class ScoredClip:
     path: str
     analysis: ClipAnalysis
-    combined: np.ndarray  # per-frame, 0..1, equal-weight avg of sharpness/exposure/shake
+    combined: np.ndarray  # per-frame, 0..1 quality+motion blend (see below)
+    motion: np.ndarray = None  # per-frame 0..1 normalized flow magnitude
 
 
 def combine_scores(clips: dict[str, ClipAnalysis]) -> list[ScoredClip]:
@@ -26,9 +27,19 @@ def combine_scores(clips: dict[str, ClipAnalysis]) -> list[ScoredClip]:
     lo, hi = np.percentile(all_sharp, [5, 95])
     span = max(hi - lo, 1e-8)
 
+    all_flow = np.concatenate([c.flow_magnitude for c in clips.values()])
+    flo, fhi = np.percentile(all_flow, [50, 95])
+    fspan = max(fhi - flo, 1e-8)
+
     scored = []
     for path, analysis in clips.items():
         sharp_norm = np.clip((analysis.sharpness - lo) / span, 0.0, 1.0)
-        combined = (sharp_norm + analysis.exposure + analysis.shake) / 3.0
-        scored.append(ScoredClip(path=path, analysis=analysis, combined=combined))
+        quality = (sharp_norm + analysis.exposure + analysis.shake) / 3.0
+        # Motion is a plus, not just a shake risk: the liveliest moment of a
+        # surf/action clip is usually the keeper. Quality still dominates
+        # (0.75) so blurry chaos doesn't win; cutter.py adds a further
+        # strong-beat bonus so big action lands on big beats.
+        motion = np.clip((analysis.flow_magnitude - flo) / fspan, 0.0, 1.0)
+        combined = 0.75 * quality + 0.25 * motion
+        scored.append(ScoredClip(path=path, analysis=analysis, combined=combined, motion=motion))
     return scored

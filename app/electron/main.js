@@ -14,6 +14,8 @@ const SESSION_DIR = path.join(app.getPath("temp"), `auto-cut-session-${process.p
 const THUMB_DIR = path.join(SESSION_DIR, "thumbs");
 const LUT_CACHE_DIR = path.join(SESSION_DIR, "luts");
 
+const AUTOSAVE_PATH = () => path.join(app.getPath("userData"), "autosave-project.json");
+
 let mainWindow;
 let cachedFfmpeg = null;
 
@@ -70,7 +72,7 @@ function resolveFfmpeg() {
   return (cachedFfmpeg = "ffmpeg");
 }
 
-const FINAL_EVENTS = new Set(["analyze_done", "render_done", "lut_done"]);
+const FINAL_EVENTS = new Set(["analyze_done", "render_done", "preview_done", "lut_done"]);
 
 function runService(args, onEvent = () => {}) {
   return new Promise((resolve, reject) => {
@@ -144,8 +146,10 @@ function escapeFilterPath(p) {
 
 function createWindow() {
   mainWindow = new BrowserWindow({
-    width: 1280,
-    height: 840,
+    width: 1440,
+    height: 900,
+    minWidth: 1080,
+    minHeight: 680,
     webPreferences: {
       preload: path.join(__dirname, "preload.js"),
       contextIsolation: true,
@@ -191,7 +195,7 @@ ipcMain.handle("dialog:selectMusic", async () => {
 });
 
 ipcMain.handle("pipeline:analyze", async (_event, { clips, music }) => {
-  const projectPath = path.join(SESSION_DIR, "project.json");
+  const projectPath = AUTOSAVE_PATH();
   const finalEvent = await runService(
     ["analyze", "--clips", ...clips, "--music", music, "--project", projectPath],
     (evt) => mainWindow.webContents.send("pipeline:progress", evt)
@@ -199,45 +203,60 @@ ipcMain.handle("pipeline:analyze", async (_event, { clips, music }) => {
   return finalEvent;
 });
 
-ipcMain.handle("pipeline:render", async (_event, { project, grading, subtitles }) => {
-  const { lutIntensity = 1, grain = 1, vignette = 1 } = grading || {};
-
-  const projectPath = path.join(SESSION_DIR, "project_render.json");
+async function runRender(project, { preview }) {
+  const projectPath = path.join(SESSION_DIR, preview ? "project_preview.json" : "project_render.json");
   fs.writeFileSync(projectPath, JSON.stringify(project));
-  const outPath = path.join(SESSION_DIR, "output.mp4");
-
+  const outPath = path.join(SESSION_DIR, preview ? "preview.mp4" : "output.mp4");
   const args = [
     "render",
     "--project", projectPath,
     "--out", outPath,
-    "--work-dir", path.join(SESSION_DIR, "render_work"),
+    "--work-dir", path.join(SESSION_DIR, preview ? "preview_work" : "render_work"),
     "--ffmpeg", resolveFfmpeg(),
-    "--lut-intensity", String(lutIntensity),
-    "--grain", String(grain),
-    "--vignette", String(vignette),
   ];
+  if (preview) args.push("--preview");
+  return runService(args, (evt) => mainWindow.webContents.send("pipeline:progress", evt));
+}
 
-  if (subtitles && subtitles.length) {
-    const subsPath = path.join(SESSION_DIR, "subtitles.json");
-    fs.writeFileSync(subsPath, JSON.stringify(subtitles));
-    args.push("--subtitles", subsPath);
+ipcMain.handle("pipeline:render", async (_event, { project }) => runRender(project, { preview: false }));
+ipcMain.handle("pipeline:preview", async (_event, { project }) => runRender(project, { preview: true }));
+
+// Autosave: the whole project (slots, choices, settings, subtitles) is one
+// JSON in userData, rewritten on every edit so a crash/close loses nothing.
+ipcMain.handle("project:save", async (_event, { project }) => {
+  fs.writeFileSync(AUTOSAVE_PATH(), JSON.stringify(project));
+  return AUTOSAVE_PATH();
+});
+ipcMain.handle("project:load", async () => {
+  try {
+    return JSON.parse(fs.readFileSync(AUTOSAVE_PATH(), "utf-8"));
+  } catch {
+    return null;
   }
-
-  const finalEvent = await runService(args, (evt) => mainWindow.webContents.send("pipeline:progress", evt));
-  return finalEvent;
+});
+ipcMain.handle("project:clear", async () => {
+  try { fs.unlinkSync(AUTOSAVE_PATH()); } catch { /* already gone */ }
+  return true;
 });
 
-ipcMain.handle("thumbnail:get", async (_event, { clipPath, time, grading }) => {
-  const { lutIntensity = 1, grain = 1, vignette = 1 } = grading || {};
-  const key = crypto
-    .createHash("md5")
-    .update(`${clipPath}@${time}@${lutIntensity}@${grain}@${vignette}`)
-    .digest("hex");
+ipcMain.handle("dialog:saveOutput", async (_event, { fromPath }) => {
+  const result = await dialog.showSaveDialog(mainWindow, {
+    title: "儲存成品影片",
+    defaultPath: "autocut-output.mp4",
+    filters: [{ name: "Video", extensions: ["mp4"] }],
+  });
+  if (result.canceled || !result.filePath) return null;
+  fs.copyFileSync(fromPath, result.filePath);
+  return result.filePath;
+});
+
+ipcMain.handle("thumbnail:get", async (_event, { clipPath, time }) => {
+  // Plain frame grab, cached forever per (clip,time): style is previewed
+  // with CSS filters in the renderer, so sliders never re-run ffmpeg.
+  const key = crypto.createHash("md5").update(`${clipPath}@${time}`).digest("hex");
   const dest = path.join(THUMB_DIR, `${key}.jpg`);
   if (fs.existsSync(dest)) return dest;
-
-  const lutPath = await getLutPath(lutIntensity);
-  const vf = buildGradingFilter(lutPath, grain, vignette);
+  const vf = "scale=320:-2";
 
   await new Promise((resolve, reject) => {
     const proc = spawn(resolveFfmpeg(), [

@@ -62,11 +62,21 @@ def cmd_analyze(args: argparse.Namespace) -> None:
     filled = sum(1 for s in slots if s.candidates)
 
     project = {
+        "version": 2,
         "music_path": args.music,
         "clip_paths": clip_paths,
+        "clips": [{"path": pth, "duration": round(float(analyses[pth].duration), 3)}
+                  for pth in clip_paths],
         "tempo_bpm": beats.tempo_bpm,
         "beat_confident": beats.confident,
+        "duration": round(float(beats.duration), 3),
+        "beat_times": [round(float(t), 3) for t in beats.beat_times],
+        "beat_strength": [round(float(x), 3) for x in beats.strength],
+        "waveform": [round(float(x), 3) for x in (beats.waveform if beats.waveform is not None else [])],
         "slots": [s.to_dict() for s in slots],
+        # UI-owned state, persisted in the same JSON so autosave = one file.
+        "settings": {"aspect": "16:9", "style": "cinema", "style_intensity": 1.0},
+        "subtitles": [],
     }
     os.makedirs(os.path.dirname(args.project) or ".", exist_ok=True)
     with open(args.project, "w", encoding="utf-8") as f:
@@ -87,6 +97,17 @@ def cmd_make_lut(args: argparse.Namespace) -> None:
     emit("lut_done", out=args.out, intensity=args.intensity)
 
 
+# Style preset -> (lut_intensity, grain, vignette) at intensity 1.0.
+# The UI previews these with CSS filters; render applies the real thing.
+STYLE_PRESETS = {
+    "original": (0.0, 0.0, 0.0),
+    "cinema": (1.0, 1.0, 1.0),
+    "clean": (0.35, 0.0, 0.25),
+    "vivid": (0.7, 0.3, 0.5),
+    "mono": (0.0, 0.8, 1.0),  # lut off; grain+vignette only (true mono needs its own LUT)
+}
+
+
 def cmd_render(args: argparse.Namespace) -> None:
     with open(args.project, "r", encoding="utf-8") as f:
         project = json.load(f)
@@ -95,27 +116,45 @@ def cmd_render(args: argparse.Namespace) -> None:
 
     os.makedirs(args.work_dir, exist_ok=True)
     lut_path = args.lut
-    if lut_path is None:
-        lut_path = os.path.join(args.work_dir, "teal_orange_placeholder.cube")
-        write_cube(lut_path, intensity=args.lut_intensity)
 
     srt_path = None
+    cues = project.get("subtitles", [])
     if args.subtitles:
         with open(args.subtitles, "r", encoding="utf-8") as f:
             cues = json.load(f)
-        if cues:
-            srt_path = os.path.join(args.work_dir, "subtitles.srt")
-            write_srt(cues, srt_path)
+    if cues:
+        srt_path = os.path.join(args.work_dir, "subtitles.srt")
+        write_srt(cues, srt_path)
+
+    settings = project.get("settings", {})
+    aspect = args.aspect or settings.get("aspect", "16:9")
+    style = args.style or settings.get("style", "cinema")
+    intensity = args.style_intensity if args.style_intensity is not None \
+        else float(settings.get("style_intensity", 1.0))
+    lut_i, grain, vignette = STYLE_PRESETS.get(style, STYLE_PRESETS["cinema"])
+    # Explicit legacy flags still win when provided.
+    if args.lut_intensity is not None:
+        lut_i = args.lut_intensity
+    if args.grain is not None:
+        grain = args.grain
+    if args.vignette is not None:
+        vignette = args.vignette
+    if lut_path is None or args.style or args.style_intensity is not None:
+        lut_path = os.path.join(args.work_dir, "style.cube")
+        write_cube(lut_path, intensity=lut_i * intensity)
 
     emit("progress", stage="render", message="assembling output", current=0, total=len(slots))
     assemble(
         slots, project["music_path"], lut_path, args.out, args.work_dir,
         ffmpeg_bin=args.ffmpeg,
-        grain_strength=args.grain,
-        vignette_strength=args.vignette,
+        grain_strength=grain * intensity,
+        vignette_strength=vignette * intensity,
         srt_path=srt_path,
+        aspect=aspect,
+        preview=args.preview,
     )
-    emit("render_done", output_path=args.out)
+    emit("preview_done" if args.preview else "render_done",
+         output_path=args.out, aspect=aspect, preview=args.preview)
 
 
 def main() -> None:
@@ -138,9 +177,14 @@ def main() -> None:
     p_render.add_argument("--out", required=True)
     p_render.add_argument("--work-dir", default="_work")
     p_render.add_argument("--lut", default=None, help="pre-made .cube file; if omitted, one is generated at --lut-intensity")
-    p_render.add_argument("--lut-intensity", type=float, default=1.0)
-    p_render.add_argument("--grain", type=float, default=1.0)
-    p_render.add_argument("--vignette", type=float, default=1.0)
+    p_render.add_argument("--lut-intensity", type=float, default=None)
+    p_render.add_argument("--grain", type=float, default=None)
+    p_render.add_argument("--vignette", type=float, default=None)
+    p_render.add_argument("--aspect", choices=["16:9", "9:16", "1:1"], default=None)
+    p_render.add_argument("--style", choices=list(STYLE_PRESETS), default=None)
+    p_render.add_argument("--style-intensity", type=float, default=None)
+    p_render.add_argument("--preview", action="store_true",
+                          help="half-res ultrafast rough cut for in-app preview")
     p_render.add_argument("--subtitles", default=None, help="path to a JSON file of [{start,end,text}, ...] cues")
     p_render.add_argument("--ffmpeg", default="ffmpeg")
     p_render.set_defaults(func=cmd_render)

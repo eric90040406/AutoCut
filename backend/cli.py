@@ -26,6 +26,8 @@ def main() -> None:
     parser.add_argument("--work-dir", default="_work", help="scratch directory for intermediate files")
     parser.add_argument("--lut", default=None, help=".cube LUT file; generates the teal-orange placeholder if omitted")
     parser.add_argument("--ffmpeg", default="ffmpeg", help="path to the ffmpeg binary")
+    parser.add_argument("--aspect", choices=["16:9", "9:16", "1:1"], default="16:9")
+    parser.add_argument("--preview", action="store_true", help="half-res ultrafast rough cut")
     args = parser.parse_args()
 
     clip_paths = sorted(glob.glob(args.clips))
@@ -59,7 +61,7 @@ def main() -> None:
         write_cube(lut_path)
 
     print(f"[5/5] assembling output -> {args.out}")
-    assemble(slots, args.music, lut_path, args.out, args.work_dir, ffmpeg_bin=args.ffmpeg)
+    assemble(slots, args.music, lut_path, args.out, args.work_dir, ffmpeg_bin=args.ffmpeg, aspect=args.aspect, preview=args.preview)
     print("done")
 
 

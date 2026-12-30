@@ -20,6 +20,9 @@ from .cutter import Slot
 OUTPUT_WIDTH = 1920
 OUTPUT_HEIGHT = 1080
 OUTPUT_FPS = 60
+
+# aspect -> (width, height) at full quality; preview renders at half size.
+ASPECTS = {"16:9": (1920, 1080), "9:16": (1080, 1920), "1:1": (1080, 1080)}
 MUSIC_VOLUME_DB = -15  # fixed reduced level; no auto-ducking (PRD 4.8)
 
 
@@ -45,7 +48,9 @@ def _has_audio_stream(clip_path: str, ffmpeg_bin: str) -> bool:
     return bool(result.stdout.strip())
 
 
-def _conform_segment(clip_path: str, in_time: float, out_time: float, dest: str, ffmpeg_bin: str) -> None:
+def _conform_segment(clip_path: str, in_time: float, out_time: float, dest: str, ffmpeg_bin: str,
+                     width: int = OUTPUT_WIDTH, height: int = OUTPUT_HEIGHT,
+                     fps: int = OUTPUT_FPS, preset: str = "fast", crf: str = "18") -> None:
     """Trim one slot's segment and conform it to a common fps/resolution
     (Q14: center-crop to 16:9, scale to 1080p, retime to 60fps), keeping
     its original audio track (PRD 4.8: never fully muted). Source clips
@@ -53,7 +58,9 @@ def _conform_segment(clip_path: str, in_time: float, out_time: float, dest: str,
     in instead, so every segment -- and the final concat -- always has an
     audio track for the mixdown stage to reference."""
     duration = out_time - in_time
-    vf = f"scale={OUTPUT_WIDTH}:-2,crop={OUTPUT_WIDTH}:{OUTPUT_HEIGHT},fps={OUTPUT_FPS},setsar=1"
+    # Cover-crop to the target aspect: scale so both dims cover, then center-crop.
+    vf = (f"scale={width}:{height}:force_original_aspect_ratio=increase,"
+          f"crop={width}:{height},fps={fps},setsar=1")
 
     if _has_audio_stream(clip_path, ffmpeg_bin):
         cmd = [
@@ -62,7 +69,7 @@ def _conform_segment(clip_path: str, in_time: float, out_time: float, dest: str,
             "-i", clip_path,
             "-t", f"{duration:.6f}",
             "-vf", vf,
-            "-c:v", "libx264", "-preset", "fast", "-crf", "18",
+            "-c:v", "libx264", "-preset", preset, "-crf", crf,
             "-c:a", "aac", "-b:a", "192k",
             dest,
         ]
@@ -75,7 +82,7 @@ def _conform_segment(clip_path: str, in_time: float, out_time: float, dest: str,
             "-t", f"{duration:.6f}",
             "-vf", vf,
             "-map", "0:v", "-map", "1:a",
-            "-c:v", "libx264", "-preset", "fast", "-crf", "18",
+            "-c:v", "libx264", "-preset", preset, "-crf", crf,
             "-c:a", "aac", "-b:a", "192k", "-shortest",
             dest,
         ]
@@ -112,6 +119,9 @@ def _concat_with_transitions(
     transitions: list[str | None],
     dest: str,
     ffmpeg_bin: str,
+    fps: int = OUTPUT_FPS,
+    preset: str = "fast",
+    crf: str = "18",
 ) -> None:
     """Join segments with a mix of hard cuts and xfade transitions (PRD
     4.7: strong beats get a flash/zoom impact, everything else a hard
@@ -138,7 +148,7 @@ def _concat_with_transitions(
     # output -- to the same explicit timebase so any node can feed any
     # other node later in the chain.
     for i in range(len(segment_paths)):
-        filter_parts.append(f"[{i}:v]settb=1/{OUTPUT_FPS},fps={OUTPUT_FPS}[vn{i}]")
+        filter_parts.append(f"[{i}:v]settb=1/{fps},fps={fps}[vn{i}]")
 
     prev_v, prev_a = "vn0", "0:a"
     cursor = durations[0]  # cumulative duration of prev_v/prev_a's timeline so far
@@ -157,13 +167,13 @@ def _concat_with_transitions(
             offset = cursor - dur
             filter_parts.append(
                 f"[{prev_v}][{cur_v}]xfade=transition={trans}:duration={dur:.3f}:offset={offset:.3f},"
-                f"settb=1/{OUTPUT_FPS}[{out_v}]"
+                f"settb=1/{fps}[{out_v}]"
             )
             cursor = cursor + durations[i] - dur
         else:
             # No transition requested, or the adjacent segments are too
             # short for one to fit safely -- hard cut instead.
-            filter_parts.append(f"[{prev_v}][{cur_v}]concat=n=2:v=1:a=0,settb=1/{OUTPUT_FPS}[{out_v}]")
+            filter_parts.append(f"[{prev_v}][{cur_v}]concat=n=2:v=1:a=0,settb=1/{fps}[{out_v}]")
             cursor = cursor + durations[i]
 
         prev_v, prev_a = out_v, out_a
@@ -173,7 +183,7 @@ def _concat_with_transitions(
         ffmpeg_bin, "-y", *inputs,
         "-filter_complex", filter_complex,
         "-map", f"[{prev_v}]", "-map", f"[{prev_a}]",
-        "-c:v", "libx264", "-preset", "fast", "-crf", "18",
+        "-c:v", "libx264", "-preset", preset, "-crf", crf,
         "-c:a", "aac", "-b:a", "192k",
         dest,
     ]
@@ -197,6 +207,8 @@ def _grade_and_mix(
     grain_strength: float = 1.0,
     vignette_strength: float = 1.0,
     srt_path: str | None = None,
+    preset: str = "medium",
+    crf: str = "18",
 ) -> None:
     """Apply LUT + grain/vignette (Q10, adjustable via sliders in the
     review screen) and mix the kept original audio with the background
@@ -227,7 +239,7 @@ def _grade_and_mix(
         "-filter_complex", filter_complex,
         "-map", "0:v", "-vf", vf,
         "-map", "[aout]",
-        "-c:v", "libx264", "-preset", "medium", "-crf", "18",
+        "-c:v", "libx264", "-preset", preset, "-crf", crf,
         "-c:a", "aac", "-b:a", "192k",
         "-shortest",
         output_path,
@@ -245,7 +257,16 @@ def assemble(
     grain_strength: float = 1.0,
     vignette_strength: float = 1.0,
     srt_path: str | None = None,
+    aspect: str = "16:9",
+    preview: bool = False,
 ) -> None:
+    width, height = ASPECTS.get(aspect, ASPECTS["16:9"])
+    fps, preset, crf = OUTPUT_FPS, "fast", "18"
+    if preview:
+        # Rough-cut preview: half resolution, 30fps, ultrafast -- meant to
+        # be regenerated on every edit, not to be the deliverable.
+        width, height = width // 2, height // 2
+        fps, preset, crf = 30, "ultrafast", "26"
     os.makedirs(work_dir, exist_ok=True)
     segment_paths: list[str] = []
     transitions: list[str | None] = []
@@ -254,7 +275,8 @@ def assemble(
             continue  # nothing fit this slot; leave a gap rather than crash (V1 accepts this)
         cand = slot.candidates[slot.chosen]
         seg_path = os.path.join(work_dir, f"seg_{i:04d}.mp4")
-        _conform_segment(cand.clip_path, cand.in_time, cand.out_time, seg_path, ffmpeg_bin)
+        _conform_segment(cand.clip_path, cand.in_time, cand.out_time, seg_path, ffmpeg_bin,
+                         width=width, height=height, fps=fps, preset=preset, crf=crf)
         if segment_paths:
             transitions.append(slot.transition_in)
         segment_paths.append(seg_path)
@@ -263,8 +285,10 @@ def assemble(
         raise RuntimeError("no slots produced a usable segment")
 
     concat_path = os.path.join(work_dir, "concat.mp4")
-    _concat_with_transitions(segment_paths, transitions, concat_path, ffmpeg_bin)
+    _concat_with_transitions(segment_paths, transitions, concat_path, ffmpeg_bin,
+                             fps=fps, preset=preset, crf=crf)
     _grade_and_mix(
         concat_path, music_path, lut_path, output_path, ffmpeg_bin,
         grain_strength=grain_strength, vignette_strength=vignette_strength, srt_path=srt_path,
+        preset="ultrafast" if preview else "medium", crf=crf,
     )

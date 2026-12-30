@@ -87,21 +87,27 @@ def _best_window(
     prefix: np.ndarray,
     need_frames: int,
     used: list[tuple[int, int]],
+    scene_cuts: np.ndarray | None = None,
 ) -> tuple[int, float] | None:
     n = len(combined)
     if need_frames <= 0 or need_frames > n:
         return None
-    best_start, best_score = None, -1.0
-    for start in range(0, n - need_frames + 1):
-        end = start + need_frames
-        if any(start < u_end and end > u_start for u_start, u_end in used):
-            continue
-        avg = (prefix[end] - prefix[start]) / need_frames
-        if avg > best_score:
-            best_score, best_start = avg, start
-    if best_start is None:
+    # Vectorized: window averages from prefix sums, invalid starts masked
+    # out (used ranges + windows straddling a hard scene cut -- the chosen
+    # segment should be one continuous shot).
+    starts = np.arange(0, n - need_frames + 1)
+    avgs = (prefix[starts + need_frames] - prefix[starts]) / need_frames
+    valid = np.ones(len(starts), dtype=bool)
+    for u_start, u_end in used:
+        valid &= ~((starts < u_end) & (starts + need_frames > u_start))
+    if scene_cuts is not None and len(scene_cuts):
+        for cut in scene_cuts:
+            valid &= ~((starts < cut) & (starts + need_frames > cut))
+    if not valid.any():
         return None
-    return best_start, best_score
+    avgs = np.where(valid, avgs, -np.inf)
+    best_start = int(np.argmax(avgs))
+    return best_start, float(avgs[best_start])
 
 
 def _refine_boundary(sharpness: np.ndarray, frame: int) -> int:
@@ -136,10 +142,16 @@ def build_slots(beats: BeatResult, clips: list[ScoredClip]) -> list[Slot]:
             fps = clip.analysis.fps
             need_frames = int(round(slot_duration * fps))
             prefix = _prefix_sums(clip.combined)
-            result = _best_window(clip.combined, prefix, need_frames, used_ranges[clip.path])
+            result = _best_window(clip.combined, prefix, need_frames, used_ranges[clip.path],
+                                  scene_cuts=clip.analysis.scene_cuts)
             if result is None:
                 continue
             start_frame, score = result
+            # Strong beat -> reward action: scale the motion bonus by how
+            # strong this beat is, so peak movement lands on peak music.
+            if clip.motion is not None and i < len(beats.strength):
+                motion_avg = float(clip.motion[start_frame:start_frame + need_frames].mean())
+                score = score + 0.15 * float(beats.strength[i]) * motion_avg
             candidates.append((score, clip, start_frame, start_frame + need_frames))
 
         candidates.sort(key=lambda c: c[0], reverse=True)
